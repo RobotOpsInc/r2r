@@ -752,6 +752,72 @@ impl Node {
         Ok(receiver)
     }
 
+    /// Subscribe to a ROS topic using a caller-provided type support handle.
+    ///
+    /// This behaves exactly like [`Node::subscribe_raw`] — it returns a
+    /// `Stream` of non-deserialized `Vec<u8>` CDR payloads — but instead of
+    /// looking the type support up in the compile-time message registry
+    /// (`WrappedNativeMsgUntyped::new_from`), it uses the
+    /// `rosidl_message_type_support_t` handle supplied by the caller.
+    ///
+    /// This lets a process subscribe to message types whose packages were
+    /// **not** present when this crate was compiled, by resolving the type
+    /// support at runtime (e.g. `dlopen` of the installed
+    /// `lib<pkg>__rosidl_typesupport_c.so` and `dlsym` of the
+    /// `rosidl_typesupport_c__get_message_type_support_handle__<pkg>__msg__<Type>`
+    /// getter). This is the rosbag2 model for recording arbitrary installed
+    /// types without recompilation.
+    ///
+    /// The handle is passed as a type-erased `*const c_void` so callers do not
+    /// need to depend on the `r2r_rcl` bindings to name
+    /// `rosidl_message_type_support_t`. It is cast back internally.
+    ///
+    /// # Safety
+    ///
+    /// `ts` must be a valid, non-null pointer to a
+    /// `rosidl_message_type_support_t` that lives at least as long as the
+    /// returned subscription stream (in practice: keep the `dlopen` handle of
+    /// the providing library loaded for the lifetime of the subscription).
+    /// Passing a handle that does not match the messages actually published on
+    /// `topic` is undefined behavior in the underlying rmw layer.
+    pub unsafe fn subscribe_raw_with_ts(
+        &mut self, topic: &str, ts: *const std::os::raw::c_void, qos_profile: QosProfile,
+    ) -> Result<impl Stream<Item = Vec<u8>> + Unpin> {
+        let ts = ts as *const rosidl_message_type_support_t;
+        if ts.is_null() {
+            return Err(Error::RCL_RET_INVALID_ARGUMENT);
+        }
+
+        // Keep a buffer to reduce number of allocations. The rmw will
+        // resize it if the message size exceeds the buffer size. This mirrors
+        // `subscribe_raw` exactly.
+        let mut msg_buf: rcl_serialized_message_t =
+            unsafe { rcutils_get_zero_initialized_uint8_array() };
+        let ret = unsafe {
+            rcutils_uint8_array_init(
+                &mut msg_buf as *mut rcl_serialized_message_t,
+                0,
+                &rcutils_get_default_allocator(),
+            )
+        };
+
+        if ret != RCL_RET_OK as i32 {
+            return Err(Error::from_rcl_error(ret));
+        }
+
+        let subscription_handle =
+            create_subscription_helper(self.node_handle.as_mut(), topic, ts, qos_profile)?;
+        let (sender, receiver) = mpsc::channel::<Vec<u8>>(10);
+
+        let ws = RawSubscriber {
+            rcl_handle: subscription_handle,
+            msg_buf,
+            sender,
+        };
+        self.subscribers.push(Box::new(ws));
+        Ok(receiver)
+    }
+
     /// Create a ROS service.
     ///
     /// This function returns a `Stream` of `ServiceRequest`:s. Call
